@@ -5,6 +5,7 @@ import type { DeviceId } from "../Device";
 import {
 	type Event,
 	createEventSchema,
+	migrateEventSchema,
 	getEvents,
 	insertEvent,
 	deleteEvents as deleteEventsFromDb,
@@ -258,7 +259,9 @@ export function useEventStorage() {
 						setSavedEvents((prev) => {
 							const updated = [...prev];
 							for (const event of eventsToUpdate) {
-								const index = updated.findIndex((e) => e.key === event.key);
+								const index = updated.findIndex(
+									(e) => e.key === event.key && e.device === event.device,
+								);
 								if (index !== -1) {
 									updated[index] = event;
 								}
@@ -333,7 +336,11 @@ export function useEventStorage() {
 
 	const deleteEvent = async (event: Event) => {
 		await deleteEventFromDb(db)(event);
-		setSavedEvents(savedEvents().filter((e) => e.key !== event.key));
+		setSavedEvents(
+			savedEvents().filter(
+				(e) => e.key !== event.key || e.device !== event.device,
+			),
+		);
 	};
 
 	const deleteEvents = async (options?: {
@@ -364,6 +371,7 @@ export function useEventStorage() {
 	onMount(async () => {
 		try {
 			await db.execute(createEventSchema);
+			await migrateEventSchema(db);
 			setSavedEvents(await getSavedEvents());
 		} catch (error) {
 			log.logError({

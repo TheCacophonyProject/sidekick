@@ -1579,7 +1579,13 @@ const [DeviceProvider, useDevice] = createContextProvider(() => {
 		const eventKeys = await getEventKeys(device);
 		deviceEventKeys.set(device.id, eventKeys ?? []);
 		if (!eventKeys) return;
-		const savedKeys = new Set(storage.savedEvents().map((event) => event.key));
+		// Keys are only unique within a camera, so only this camera's saved events count.
+		const savedKeys = new Set(
+			storage
+				.savedEvents()
+				.filter((event) => event.device === device.id)
+				.map((event) => event.key),
+		);
 		const events = await getEvents(
 			device,
 			eventKeys.filter((key) => !savedKeys.has(key.toString())),
