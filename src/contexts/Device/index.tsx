@@ -1478,6 +1478,9 @@ const [DeviceProvider, useDevice] = createContextProvider(() => {
 		}
 	};
 
+	// Cameras can have thousands of events, too many to ask for in a single request.
+	const EVENTS_BATCH_SIZE = 100;
+
 	const deleteUploadedEvents = async (device: ConnectedDevice) => {
 		try {
 			const { url } = device;
@@ -1490,10 +1493,10 @@ const [DeviceProvider, useDevice] = createContextProvider(() => {
 				(event) => currEvents.includes(Number(event.key)) && event.isUploaded,
 			);
 			const keys = eventsToDel.map((event) => Number(event.key));
-			if (keys.length !== 0) {
+			for (let i = 0; i < keys.length; i += EVENTS_BATCH_SIZE) {
 				const res = await DevicePlugin.deleteEvents({
 					url,
-					keys: JSON.stringify(keys),
+					keys: JSON.stringify(keys.slice(i, i + EVENTS_BATCH_SIZE)),
 				});
 				if (!res.success) return;
 			}
@@ -1513,19 +1516,23 @@ const [DeviceProvider, useDevice] = createContextProvider(() => {
 		}
 	};
 
+	// An event that couldn't be read on the camera (for example because it was sent to the
+	// API and removed in the meantime) has no event, so it is skipped without losing the rest.
 	const eventSchema = z.record(
 		z.string(),
 		z.object({
-			event: z.object({
-				Type: z.string(),
-				Timestamp: z.string(),
-				Details: z.any(),
-			}),
+			event: z
+				.object({
+					Type: z.string(),
+					Timestamp: z.string(),
+					Details: z.any(),
+				})
+				.optional(),
 			success: z.boolean(),
 		}),
 	);
 
-	const getEvents = async (device: ConnectedDevice, keys: number[]) => {
+	const getEventsBatch = async (device: ConnectedDevice, keys: number[]) => {
 		try {
 			const { url } = device;
 			const res = await DevicePlugin.getEvents({
@@ -1537,15 +1544,18 @@ const [DeviceProvider, useDevice] = createContextProvider(() => {
 			const events = eventSchema.safeParse(json);
 			if (!events.success) return [];
 
-			const eventsWithDevice = Object.entries(events.data).map(
-				([key, value]) => ({
-					...value.event,
-					key,
-					device: device.id,
-					isProd: device.isProd,
-				}),
+			return Object.entries(events.data).flatMap(([key, value]) =>
+				value.success && value.event
+					? [
+							{
+								...value.event,
+								key,
+								device: device.id,
+								isProd: device.isProd,
+							},
+						]
+					: [],
 			);
-			return eventsWithDevice;
 		} catch (error) {
 			log.logError({
 				message: "Could not get events",
@@ -1555,16 +1565,30 @@ const [DeviceProvider, useDevice] = createContextProvider(() => {
 		}
 	};
 
+	const getEvents = async (device: ConnectedDevice, keys: number[]) => {
+		const events = [];
+		for (let i = 0; i < keys.length; i += EVENTS_BATCH_SIZE) {
+			events.push(
+				...(await getEventsBatch(device, keys.slice(i, i + EVENTS_BATCH_SIZE))),
+			);
+		}
+		return events;
+	};
+
 	const saveEvents = async (device: ConnectedDevice) => {
 		const eventKeys = await getEventKeys(device);
 		deviceEventKeys.set(device.id, eventKeys ?? []);
 		if (!eventKeys) return;
-		const savedEvents = storage.savedEvents();
+		// Keys are only unique within a camera, so only this camera's saved events count.
+		const savedKeys = new Set(
+			storage
+				.savedEvents()
+				.filter((event) => event.device === device.id)
+				.map((event) => event.key),
+		);
 		const events = await getEvents(
 			device,
-			eventKeys.filter(
-				(key) => !savedEvents.find((event) => event.key === key.toString()),
-			),
+			eventKeys.filter((key) => !savedKeys.has(key.toString())),
 		);
 		for (const event of events) {
 			storage?.saveEvent({

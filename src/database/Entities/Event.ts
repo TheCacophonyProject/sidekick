@@ -4,18 +4,35 @@ import { removeEscapedQuotes } from "..";
 
 const DBName = "events";
 
-// SQLite schema
+// SQLite schema. A key is only unique within a device, as each camera numbers its own events.
 export const createEventSchema = `
 CREATE TABLE IF NOT EXISTS ${DBName} (
-  key TEXT PRIMARY KEY,
+  key TEXT NOT NULL,
   timestamp TEXT NOT NULL,
   type TEXT NOT NULL,
   device TEXT NOT NULL,
   details TEXT NOT NULL,
   isUploaded BOOLEAN NOT NULL DEFAULT 0,
-  isProd BOOLEAN NOT NULL DEFAULT 0
+  isProd BOOLEAN NOT NULL DEFAULT 0,
+  PRIMARY KEY (key, device)
 );
 `;
+
+// Older versions had key as the only primary key, so events from a camera were dropped when
+// another camera's event had the same key. Rebuild the table with the key and device.
+export const migrateEventSchema = async (db: SQLiteDBConnection) => {
+  const table = await db.query(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '${DBName}';`
+  );
+  const sql: string = table.values?.[0]?.sql ?? "";
+  if (!/key TEXT PRIMARY KEY/i.test(sql)) return;
+  await db.execute(`
+    ALTER TABLE ${DBName} RENAME TO ${DBName}_old;
+    ${createEventSchema}
+    INSERT INTO ${DBName} SELECT key, timestamp, type, device, details, isUploaded, isProd FROM ${DBName}_old;
+    DROP TABLE ${DBName}_old;
+  `);
+};
 
 const EventSchema = z.object({
   key: z.string(),
@@ -31,8 +48,8 @@ export type Event = z.infer<typeof EventSchema>;
 
 export const insertEvent = (db: SQLiteDBConnection) => async (event: Event) => {
   // check if event exists
-  const sqlCheck = `SELECT * FROM ${DBName} WHERE key = '${event.key}';`;
-  const existing = await db.query(sqlCheck);
+  const sqlCheck = `SELECT * FROM ${DBName} WHERE key = ? AND device = ?;`;
+  const existing = await db.query(sqlCheck, [event.key, event.device]);
   if (existing.values && existing.values.length > 0) return existing.values[0];
 
   const sql = `INSERT INTO ${DBName} (key, timestamp, type, device, details, isUploaded, isProd) VALUES (?, ?, ?, ?, ?, ?, ?);`;
@@ -78,8 +95,8 @@ export const getEvents =
 export const updateEvent = (db: SQLiteDBConnection) => async (event: Event) => {
   const sql = `UPDATE ${DBName} SET isUploaded = ${
     event.isUploaded ? 1 : 0
-  } WHERE key = '${event.key}';`;
-  return db.run(sql);
+  } WHERE key = ? AND device = ?;`;
+  return db.run(sql, [event.key, event.device]);
 };
 
 /**
@@ -93,8 +110,8 @@ export const updateEvents =
 
     // Create update statements for all events
     const statements = events.map((event) => ({
-      statement: `UPDATE ${DBName} SET isUploaded = ? WHERE key = ?;`,
-      values: [event.isUploaded ? 1 : 0, event.key],
+      statement: `UPDATE ${DBName} SET isUploaded = ? WHERE key = ? AND device = ?;`,
+      values: [event.isUploaded ? 1 : 0, event.key, event.device],
     }));
 
     // Execute all updates in one batch
@@ -102,17 +119,17 @@ export const updateEvents =
   };
 
 export const deleteEvent = (db: SQLiteDBConnection) => async (event: Event) => {
-  const sql = `DELETE FROM ${DBName} WHERE key = '${event.key}';`;
-  return db.run(sql);
+  const sql = `DELETE FROM ${DBName} WHERE key = ? AND device = ?;`;
+  return db.run(sql, [event.key, event.device]);
 };
 
 export const deleteEvents =
   (db: SQLiteDBConnection) => async (events: Event[]) => {
     if (events.length === 0) return;
 
-    // Simple SQL statement to delete multiple records
-    const sql = `DELETE FROM ${DBName} WHERE key IN (${events
-      .map((e) => `'${e.key}'`)
-      .join(",")});`;
-    return await db.run(sql);
+    const statements = events.map((event) => ({
+      statement: `DELETE FROM ${DBName} WHERE key = ? AND device = ?;`,
+      values: [event.key, event.device],
+    }));
+    return await db.executeSet(statements);
   };
